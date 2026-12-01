@@ -348,6 +348,199 @@ def test_order_progress_queryable_on_both_chains(client):
     assert dst["inbox"]["amount"] == 12
 
 
+# ------------------------------------------------- timeout refund fixes
+def test_attestation_issued_despite_rejection_record(client):
+    """拒收记录不影响开证: late receive rejected, receipt not yet relayed,
+    destination must still issue the non-arrival proof (was 409 order_arrived).
+    """
+    _faucet(client, "chain-a", "alice", 100)
+    order = _full_send(client, "chain-a", "alice", "bob", 30, deadline=5,
+                       dest_chain="chain-b")
+    _advance(client, "chain-b", 6)  # past the deadline before first receive
+    recv, _ = _relay_receive(client, "chain-b", order, src_chain="chain-a")
+    assert recv["status"] == "rejected"
+
+    # rejection receipt deliberately NOT relayed back; sender asks for a proof
+    r = client.post("/chains/chain-b/attestations/non-arrival",
+                    json={"order_id": order["order_id"], "dest_chain": "chain-b"})
+    assert r.status_code == 200, r.text
+    proof = r.json()
+    assert proof["result"] == "not_arrived"
+
+    # the proof refunds the locked assets on the source chain
+    refund = client.post("/chains/chain-a/refunds",
+                         json={"order_id": order["order_id"],
+                               "non_arrival_proof": proof})
+    assert refund.status_code == 200 and refund.json()["status"] == "refunded"
+    assert _balance(client, "chain-a", "alice") == 100
+
+
+def test_proof_stays_valid_after_late_rejected_receive(client):
+    """证明开出后迟到的收单补到并被拒，原证明仍可用于退款。"""
+    _faucet(client, "chain-a", "alice", 100)
+    order = _full_send(client, "chain-a", "alice", "bob", 25, deadline=4,
+                       dest_chain="chain-b")
+    client.post("/chains/chain-b/orders/register",
+                json={"order_id": order["order_id"], "deadline_block": 4})
+    _advance(client, "chain-b", 5)  # height 5 > deadline 4
+    proof = client.post("/chains/chain-b/attestations/non-arrival",
+                        json={"order_id": order["order_id"],
+                              "dest_chain": "chain-b"}).json()
+    assert proof["result"] == "not_arrived"
+
+    # the late receive finally arrives and is rejected (inbox record written)
+    recv, _ = _relay_receive(client, "chain-b", order, src_chain="chain-a")
+    assert recv["status"] == "rejected"
+
+    # the ORIGINAL proof (issued before the rejection record) still refunds
+    r = client.post("/chains/chain-a/refunds",
+                    json={"order_id": order["order_id"],
+                          "non_arrival_proof": proof})
+    assert r.status_code == 200 and r.json()["status"] == "refunded"
+    assert _balance(client, "chain-a", "alice") == 100
+
+    # re-attestation after the rejection record also still works
+    r = client.post("/chains/chain-b/attestations/non-arrival",
+                    json={"order_id": order["order_id"], "dest_chain": "chain-b"})
+    assert r.status_code == 200 and r.json()["result"] == "not_arrived"
+
+
+def test_receipt_first_then_refund_claim_reports_already_refunded(client):
+    """退币顺序一: 拒收回执先办 -> 终态 rejected；后到的有效证明按原接口
+    格式告知款已退，不重复入账。"""
+    _faucet(client, "chain-a", "alice", 100)
+    order = _full_send(client, "chain-a", "alice", "bob", 40, deadline=5,
+                       dest_chain="chain-b")
+    _advance(client, "chain-b", 6)
+    recv, _ = _relay_receive(client, "chain-b", order, src_chain="chain-a")
+    assert recv["status"] == "rejected"
+
+    # 1) rejected receipt processed first -> funds returned, status rejected
+    r = client.post("/chains/chain-a/receipts", json={
+        "order_id": order["order_id"], "dest_chain": "chain-b",
+        "status": "rejected"})
+    assert r.json()["order_status"] == "rejected"
+    assert _balance(client, "chain-a", "alice") == 100
+
+    # 2) destination still issues the proof (rejection record does not block)
+    proof = client.post("/chains/chain-b/attestations/non-arrival",
+                        json={"order_id": order["order_id"],
+                              "dest_chain": "chain-b"}).json()
+
+    # 2b) a TAMPERED proof is still refused even though funds were returned
+    bad = dict(proof, deadline_block=999)
+    r = client.post("/chains/chain-a/refunds",
+                    json={"order_id": order["order_id"], "non_arrival_proof": bad})
+    assert r.status_code == 422 and r.json()["error"] == "bad_proof"
+
+    # 3) late valid refund claim: original format, says already refunded
+    r = client.post("/chains/chain-a/refunds",
+                    json={"order_id": order["order_id"],
+                          "non_arrival_proof": proof})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "already_refunded"
+    assert body["order_status"] == "rejected"
+    assert body["refunded_amount"] == 40
+    assert body["sender"] == "alice"
+    # same funds returned only once
+    assert _balance(client, "chain-a", "alice") == 100
+    # first-processed path decided the terminal state seen in queries
+    got = client.get(f"/chains/chain-a/orders/{order['order_id']}").json()
+    assert got["outbox"]["status"] == "rejected"
+
+
+def test_refund_first_then_rejected_receipt_reports_already_refunded(client):
+    """退币顺序二: 证明退款先办 -> 终态 refunded；后到的拒收回执按原接口
+    格式告知款已退，不重复入账。"""
+    _faucet(client, "chain-a", "alice", 100)
+    order = _full_send(client, "chain-a", "alice", "bob", 40, deadline=5,
+                       dest_chain="chain-b")
+    client.post("/chains/chain-b/orders/register",
+                json={"order_id": order["order_id"], "deadline_block": 5})
+    _advance(client, "chain-b", 6)
+    proof = client.post("/chains/chain-b/attestations/non-arrival",
+                        json={"order_id": order["order_id"],
+                              "dest_chain": "chain-b"}).json()
+
+    # 1) proof refund processed first -> funds returned, status refunded
+    r = client.post("/chains/chain-a/refunds",
+                    json={"order_id": order["order_id"],
+                          "non_arrival_proof": proof})
+    assert r.json()["status"] == "refunded"
+    assert _balance(client, "chain-a", "alice") == 100
+
+    # 2) late rejected receipt: original receipt format, already refunded
+    r = client.post("/chains/chain-a/receipts", json={
+        "order_id": order["order_id"], "dest_chain": "chain-b",
+        "status": "rejected"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["already_refunded"] is True
+    assert body["receipt_status"] == "rejected"
+    assert body["order_status"] == "refunded"
+    # same funds returned only once
+    assert _balance(client, "chain-a", "alice") == 100
+    got = client.get(f"/chains/chain-a/orders/{order['order_id']}").json()
+    assert got["outbox"]["status"] == "refunded"
+
+    # 3) re-sending the receipt keeps answering in the same format (no error)
+    r2 = client.post("/chains/chain-a/receipts", json={
+        "order_id": order["order_id"], "dest_chain": "chain-b",
+        "status": "rejected"})
+    assert r2.status_code == 200 and r2.json()["already_refunded"] is True
+    assert _balance(client, "chain-a", "alice") == 100
+
+
+def test_refunded_order_late_messages_survive_restart(monkeypatch):
+    """重启后补送: 已退款的单，迟到的拒收回执与重复退款请求在服务重启后
+    同样按原接口格式应答（SQLite 卷未变，等价于旧卷中的已退单）。"""
+    from app import main
+    from fastapi.testclient import TestClient
+
+    data_dir = f"{TEST_DATA_ROOT}/restart-refund-{uuid.uuid4().hex}"
+    monkeypatch.setenv("BRIDGE_DATA_DIR", data_dir)
+
+    main.state = None
+    with TestClient(main.app) as c:
+        _faucet(c, "chain-a", "alice", 90)
+        order = _full_send(c, "chain-a", "alice", "bob", 30, deadline=3,
+                           dest_chain="chain-b")
+        oid = order["order_id"]
+        c.post("/chains/chain-b/orders/register",
+               json={"order_id": oid, "deadline_block": 3})
+        _advance(c, "chain-b", 4)
+        proof = c.post("/chains/chain-b/attestations/non-arrival",
+                       json={"order_id": oid, "dest_chain": "chain-b"}).json()
+        r = c.post("/chains/chain-a/refunds",
+                   json={"order_id": oid, "non_arrival_proof": proof})
+        assert r.json()["status"] == "refunded"
+        assert _balance(c, "chain-a", "alice") == 90
+
+    # simulate process restart over the same on-disk ledgers
+    main.state = None
+    with TestClient(main.app) as c:
+        # late rejected receipt after restart: original format, no double refund
+        r = c.post("/chains/chain-a/receipts",
+                   json={"order_id": oid, "dest_chain": "chain-b",
+                         "status": "rejected"})
+        assert r.status_code == 200, r.text
+        assert r.json()["already_refunded"] is True
+        assert r.json()["order_status"] == "refunded"
+        assert _balance(c, "chain-a", "alice") == 90
+
+        # re-claiming with the same proof after restart: idempotent duplicate,
+        # no fresh credential from the destination chain needed
+        r = c.post("/chains/chain-a/refunds",
+                   json={"order_id": oid, "non_arrival_proof": proof})
+        assert r.json()["status"] == "duplicate"
+        assert _balance(c, "chain-a", "alice") == 90
+
+        # terminal state unchanged
+        got = c.get(f"/chains/chain-a/orders/{oid}").json()
+        assert got["outbox"]["status"] == "refunded"
+
+
 def test_durable_across_restart(monkeypatch):
     """Restart: same data dir, pending messages can still be relayed."""
     from app import main

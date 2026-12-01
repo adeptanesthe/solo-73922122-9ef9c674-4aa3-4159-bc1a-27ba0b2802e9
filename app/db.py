@@ -12,8 +12,18 @@ Outbox (orders created by ``send``):
     locked   -> refunded               (non-arrival proof verified, refund executed)
     locked   -> rejected               (rejected receipt arrives; funds return)
 
+    A rejected receipt and a non-arrival proof are both valid refund
+    triggers. Whichever is processed first decides the terminal state
+    (``rejected`` or ``refunded``) and returns the assets exactly once;
+    the later valid request is answered in the original endpoint format
+    with an ``already_refunded`` notice instead of an error.
+
 Inbox (orders first accepted by ``receive``):
     delivered / rejected (terminal, recorded once)
+
+    A ``rejected`` inbox record means the funds never arrived, so the
+    destination chain still issues non-arrival proofs for such orders;
+    only ``delivered`` records block attestation.
 
 Cross-chain messages are made idempotent through a dedup_events table keyed
 by (chain_id, event_type, order_id): re-sending a receive or receipt only
@@ -369,6 +379,23 @@ class Ledger:
                     "order_not_found", f"outbox order {order_id} not found", 404
                 )
             if order["status"] != "locked":
+                # A rejected receipt is itself a refund trigger; if the funds
+                # were already returned through the other timeout path (a
+                # verified non-arrival proof) the receipt stays valid but
+                # must not credit twice. Answer in the original receipt
+                # format, derived from durable state, so replays after a
+                # restart (and orders refunded in old DB volumes) behave the
+                # same. The first-processed path keeps the terminal status.
+                if status == "rejected" and order["status"] in ("refunded", "rejected"):
+                    return {
+                        "chain_id": self.chain_id,
+                        "order_id": order_id,
+                        "receipt_status": status,
+                        "order_status": order["status"],
+                        "already_refunded": True,
+                        "note": "assets already returned to sender; "
+                                "rejected receipt not applied again",
+                    }
                 raise LedgerError(
                     "order_not_pending",
                     f"order {order_id} is {order['status']}, receipt no longer accepted",
@@ -405,19 +432,22 @@ class Ledger:
     def attest_non_arrival(self, order_id: str, dest_chain: str) -> dict[str, Any]:
         """Destination chain attests that an order never arrived in time.
 
-        Only issuable after the deadline block and when no inbox record exists.
-        Deadlines are known either from a relayed ``receive`` or from an explicit
-        ``/orders/register`` call (needed when the receive message is lost).
+        Only issuable after the deadline block and when the order was never
+        *delivered*. A ``rejected`` inbox record (late receive past the
+        deadline) means the funds never arrived, so it must NOT block the
+        proof; a ``delivered`` record always does. Deadlines are known either
+        from a relayed ``receive`` or from an explicit ``/orders/register``
+        call (needed when the receive message is lost).
         """
         with self._lock, self._conn:
             height = self._block_height()
             inbox = self._conn.execute(
                 "SELECT * FROM inbox WHERE order_id=?", (order_id,)
             ).fetchone()
-            if inbox:
+            if inbox and inbox["status"] == "delivered":
                 raise LedgerError(
                     "order_arrived",
-                    f"order {order_id} is recorded as {inbox['status']}; "
+                    f"order {order_id} is recorded as delivered; "
                     "non-arrival proof cannot be issued",
                     409,
                 )
@@ -483,9 +513,24 @@ class Ledger:
                 )
             self._verify_proof(order, proof)
 
-            if order["status"] == "refunded":
-                # Should be caught by dedup, but keep the invariant explicit.
-                raise LedgerError("already_refunded", "order already refunded", 409)
+            if order["status"] in ("refunded", "rejected"):
+                # Funds already returned (proof refund or rejected receipt,
+                # whichever was processed first decided the terminal state).
+                # A late claim carrying a still-valid proof is answered in
+                # the original refund format without crediting twice. The
+                # response is derived from durable order state, so it works
+                # the same after restarts and for orders refunded in old DB
+                # volumes (no fresh credential from the destination needed).
+                return {
+                    "chain_id": self.chain_id,
+                    "order_id": order_id,
+                    "status": "already_refunded",
+                    "order_status": order["status"],
+                    "refunded_amount": order["amount"],
+                    "token": self.cfg.token,
+                    "sender": order["sender"],
+                    "note": "assets already returned to sender; no double refund",
+                }
             if order["status"] != "locked":
                 raise LedgerError(
                     "order_not_refundable",

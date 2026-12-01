@@ -12,6 +12,12 @@ Scenarios
 3. Timeout refund: an order whose receive message is lost passes its
    deadline; the destination issues a non-arrival proof and the source
    chain refunds the locked assets. Replaying the refund credits once.
+4. Both refund orders for a past-deadline REJECTED order:
+   a. rejected receipt first -> terminal `rejected`; a later valid proof
+      claim is answered in the original refund format (`already_refunded`).
+   b. proof refund first -> terminal `refunded`; the late rejected receipt
+      is answered in the original receipt format (`already_refunded`).
+   The same funds are returned exactly once in both orders.
 
 Usage:
     python scripts/demo_lost_receipt.py [base_url]
@@ -146,6 +152,71 @@ def main() -> None:
                  {"order_id": oid3, "non_arrival_proof": proof})
     assert again["status"] == "duplicate"
     assert balance("chain-a", "alice") == before + 55
+
+    # ----------------------------- 4. both refund orders on rejected orders
+    print("\n--- 4) rejected order: both refund sequences, funds returned once ---")
+
+    # 4a. rejected receipt FIRST, proof claim SECOND
+    print("\n--- 4a) rejected receipt first -> terminal 'rejected' ---")
+    o4a = call("POST", "/chains/chain-a/orders", {
+        "sender": "alice", "receiver": "dave", "amount": 60,
+        "dest_chain": "chain-b", "deadline_block": 60,
+    }, expect=201)
+    oid4a = o4a["order_id"]
+    before4a = balance("chain-a", "alice")
+    # receive arrives past the deadline -> rejected, nothing minted
+    call("POST", "/chains/chain-b/blocks/advance", params={"steps": 61})
+    recv4a = call("POST", "/chains/chain-b/receive", {
+        "order_id": oid4a, "sender": "alice", "receiver": "dave",
+        "src_chain": "chain-a", "amount": 60, "deadline_block": 60,
+    })
+    assert recv4a["status"] == "rejected"
+    # rejected receipt refunds the locked assets
+    r = call("POST", "/chains/chain-a/receipts",
+             {"order_id": oid4a, "dest_chain": "chain-b", "status": "rejected"})
+    assert r["order_status"] == "rejected"
+    assert balance("chain-a", "alice") == before4a + 60
+    # the rejection record does NOT block the non-arrival proof
+    proof4a = call("POST", "/chains/chain-b/attestations/non-arrival",
+                   {"order_id": oid4a, "dest_chain": "chain-b"})
+    # late valid proof claim: original refund format, says already refunded
+    r = call("POST", "/chains/chain-a/refunds",
+             {"order_id": oid4a, "non_arrival_proof": proof4a})
+    assert r["status"] == "already_refunded" and r["order_status"] == "rejected"
+    assert balance("chain-a", "alice") == before4a + 60  # credited once
+    got = call("GET", f"/chains/chain-a/orders/{oid4a}")
+    assert got["outbox"]["status"] == "rejected"  # first-processed path wins
+
+    # 4b. proof refund FIRST, rejected receipt SECOND
+    print("\n--- 4b) proof refund first -> terminal 'refunded' ---")
+    o4b = call("POST", "/chains/chain-a/orders", {
+        "sender": "alice", "receiver": "erin", "amount": 70,
+        "dest_chain": "chain-b", "deadline_block": 70,
+    }, expect=201)
+    oid4b = o4b["order_id"]
+    before4b = balance("chain-a", "alice")
+    call("POST", "/chains/chain-b/orders/register",
+         {"order_id": oid4b, "deadline_block": 70})
+    call("POST", "/chains/chain-b/blocks/advance", params={"steps": 71})
+    proof4b = call("POST", "/chains/chain-b/attestations/non-arrival",
+                   {"order_id": oid4b, "dest_chain": "chain-b"})
+    r = call("POST", "/chains/chain-a/refunds",
+             {"order_id": oid4b, "non_arrival_proof": proof4b})
+    assert r["status"] == "refunded"
+    assert balance("chain-a", "alice") == before4b + 70
+    # the late receive is still rejected; the ORIGINAL proof stayed valid
+    recv4b = call("POST", "/chains/chain-b/receive", {
+        "order_id": oid4b, "sender": "alice", "receiver": "erin",
+        "src_chain": "chain-a", "amount": 70, "deadline_block": 70,
+    })
+    assert recv4b["status"] == "rejected"
+    # late rejected receipt: original receipt format, says already refunded
+    r = call("POST", "/chains/chain-a/receipts",
+             {"order_id": oid4b, "dest_chain": "chain-b", "status": "rejected"})
+    assert r["already_refunded"] is True and r["order_status"] == "refunded"
+    assert balance("chain-a", "alice") == before4b + 70  # credited once
+    got = call("GET", f"/chains/chain-a/orders/{oid4b}")
+    assert got["outbox"]["status"] == "refunded"  # first-processed path wins
 
     # ------------------------------------------------------------- invariants
     print("\n--- audit ---")
